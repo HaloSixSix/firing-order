@@ -1,0 +1,31 @@
+name: android
+
+# Builds the Android app (android/) and publishes the APK as the "car-latest" release.
+on:
+  push:
+    branches: [main]
+    paths: ["android/**", "firing-order.cpp", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        working-directory: android
+        run: |
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
+          bash ./gradlew --no-daemon --stacktrace assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk ../firing-order-car.apk
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete car-latest --cleanup-tag --yes || true
+          gh release create car-latest firing-order-car.apk --target "$GITHUB_SHA" --prerelease \
+            --title "Firing Order for the car (latest build)" \
+            --notes "Android app: plays the engine through the phone while an OBD adapter reads the car. Download firing-order-car.apk on the phone and open it to install."
