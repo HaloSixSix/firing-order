@@ -100,6 +100,8 @@ static double lpCoef(double fc, double sr = SR) { return 1.0 - std::exp(-2 * PI 
 static void flushDenormals() {
 #ifdef HAS_SSE
     _mm_setcsr(_mm_getcsr() | 0x8040);
+#elif defined(__aarch64__)
+    uint64_t f; __asm__ volatile("mrs %0, fpcr" : "=r"(f)); f |= 1u << 24; __asm__ volatile("msr fpcr, %0" : : "r"(f));
 #endif
 }
 
@@ -312,6 +314,17 @@ public:
     void neutral() { if (gear || shifting) { queued = 0; beginShift(0); } }
     double gearRpm(int g) const { return wheel * ratio(g) * 60 / (2 * PI); }              // rpm the wheels would ask for
 
+    // ---- follow mode: a real car sets the road speed, the engine only makes the sound ----
+    void setFollow(bool on)      { follow = on; }
+    void followSpeed(double mps) { followVel = std::max(0.0, mps); }
+    void followGear(int g)       { wantGear = g < 0 ? -1 : std::min(g, spec.gears); }   // -1: the gearbox decides
+    void setDrivetrain(int gears, double vmaxKmh) {                                      // top gear reaches the redline at vmax
+        spec.gears = std::max(1, std::min(10, gears)); spec.vmax = clampd(vmaxKmh, 40, 450);
+        gTop = spec.redline * 2 * PI / 60 / (spec.vmax / 3.6);
+        if (gear > spec.gears) gear = spec.gears;
+        if (shiftTo > spec.gears) shiftTo = spec.gears;
+    }
+
     Telemetry telemetry() const {
         Telemetry t;
         t.rpm = rpm(); t.throttle = thr; t.pedal = pedal; t.brake = brake; t.clutch = 1 - clutchPedal;
@@ -408,6 +421,7 @@ private:
     // car
     double vel = 0, accel = 0, wheel = 0, slip = 0, tyreF = 0, gTop = 1, tcCut = 0, tcHeld = 0, showT = 0;
     bool   tcOn = true;
+    bool   follow = false; double followVel = 0; int wantGear = -1;
     double bovPhase = 0, bovT = 0, bovAmp = 0, lastThr = 0;
     double phTurbo = 0, phBlower = 0, phGear = 0, phStart = 0, phProp = 0;
     OnePole bovLp, bovHp, propLp, propHp, whLp, roadLp, windLp, windHp, scrubLp;
@@ -571,6 +585,7 @@ private:
         launchHold = spec.crackle >= 0.3 && !spec.diesel && ignition && gear == 1 && !shifting
                      && brake > 0.35 && pedal > 0.75 && vel < 0.7;
 
+        if (follow && wantGear >= 0 && !shifting && wantGear != gear) beginShift(wantGear);
         if (shifting) {
             shiftT += DT;
             const double S = spec.shiftTime, idleW = spec.idle * 2 * PI / 60, redW = spec.redline * 2 * PI / 60;
@@ -600,7 +615,7 @@ private:
                 want = ready ? std::max(pedal * smooth01((bite - 0.2) / 0.6), blip * (1 - bite) * 0.4) : blip;
                 if (ready && bite > 0.99) finishShift();
             }
-        } else if (automatic) automaticShifts();
+        } else if (automatic && !(follow && wantGear >= 0)) automaticShifts();
         bite = travel(bite, biteTo, close, open);
 
         // Traction control: closes the throttle a little and drops the odd spark.
@@ -615,7 +630,7 @@ private:
         if (autoWait > 0) { autoWait -= DT; return; }
         const double red = spec.redline, r = rpm();
         if (!ignition || r < spec.idle * 0.7) return;
-        if (gear == 0) { if (pedal > 0.03) shift(+1); return; }
+        if (gear == 0) { if (pedal > 0.03 || (follow && wheel > 0.4)) shift(+1); return; }
         const double up = std::max(spec.idle * 1.8, red * (0.29 + 0.685 * pedal));
         const double down = red * std::max(0.17 + 0.55 * pedal, brake > 0.1 ? 0.32 + 0.34 * brake : 0.0);
         if (gear < spec.gears && locked && pedal > 0.02 && r > up && std::fabs(slip) < 0.25) shift(+1);
@@ -1029,6 +1044,13 @@ private:
 
     // Driven wheels and car are separate, joined by tyre grip, so the wheels can spin or lock.
     void stepCar(double drive) {
+        if (follow) {                                                       // the real car is in charge of the speed
+            const double before = vel;
+            vel += clampd(followVel - vel, -25 * DT, 25 * DT);
+            wheel = vel; slip = 0; tyreF = 0;
+            accel += ((vel - before) / DT - accel) * DT * 12;
+            return;
+        }
         const double m = spec.mass, mw = m * 0.05;
         slip = (wheel - vel) / std::max(1.5, std::max(wheel, vel));
         tyreF = m * 9.81 * spec.grip * std::sin(1.5 * std::atan(8.5 * slip));
@@ -1072,7 +1094,7 @@ private:
         }
     }
     double roadSound() {
-        if (muteExtras || spec.propeller) return 0;
+        if (muteExtras || spec.propeller || follow) return 0;              // a real car brings its own road noise
         const double n = rng.bi(), sp = vel / 40;
         double y = roadLp.lp(n) * 3.0 * std::min(1.5, sp) + windHp.hp(windLp.lp(n)) * 0.95 * sp * sp;
         // Tyres past their grip: scrub plus a wavering squeal.
@@ -1613,6 +1635,79 @@ static bool renderFile(const EngineSpec& spec, const std::string& path, double s
     return true;
 }
 
+// Follows a real car: speed and pedal readings arrive a few times a second (from an OBD
+// adapter, say) and are smoothed and predicted a little ahead before they reach the engine.
+class CarFollower {
+public:
+    double lead = 0.12;                                  // seconds to predict ahead, covers radio and audio delay
+    void reset() { have = false; still = 0; }
+    // t: seconds on any steady clock. gear: -1 unknown (automatic), 0 park/neutral, 1.. the car's own gear.
+    void update(double t, double kmh, double pedal01, bool braking, int carGear) {
+        const double v = std::max(0.0, kmh) / 3.6;
+        if (!have || t - last > 1.0 || t <= last) { vel = v; acc = 0; }
+        else {
+            const double dt = std::max(0.005, t - last), pred = vel + acc * dt, r = v - pred;
+            vel = pred + 0.65 * r;
+            acc = clampd(acc + 0.25 * r / dt, -15.0, 15.0);
+            if (v < 0.15) { vel = v; acc = std::min(acc, 0.0); }
+            // Pedal down but not moving: in park, or held on the brake. Let it rev.
+            still = (v < 0.15 && pedal01 > 0.04) ? still + dt : 0;
+        }
+        last = t; have = true; pedal = clampd(pedal01, 0, 1); brake = braking; gear = carGear;
+    }
+    void apply(Engine& e, double now) {
+        if (!have) return;
+        const double age = now - last;
+        e.setFollow(true);
+        if (age > 3.0) { e.setThrottle(0); e.setBrake(0); return; }                 // lost the car: coast
+        e.followSpeed(vel + acc * (clampd(age, 0, 0.4) + lead));
+        e.setThrottle(pedal); e.setBrake(brake ? 0.5 : 0);
+        if (gear >= 0)        { e.setAutomatic(false); e.followGear(gear); }
+        else if (still > 0.6) { e.setAutomatic(false); e.followGear(0); }
+        else                  { e.setAutomatic(true);  e.followGear(-1); }
+    }
+private:
+    bool have = false, brake = false; int gear = -1;
+    double last = 0, vel = 0, acc = 0, pedal = 0, still = 0;
+};
+
+// A made-up drive, sampled the way an OBD adapter would deliver it, for testing follow mode.
+static bool renderFollow(const EngineSpec& spec, const std::string& path, int gears, bool log) {
+    Engine e(spec); Studio st; CarFollower f; WavWriter w;
+    st.volume = 0.9;
+    if (!w.open(path)) { std::fprintf(stderr, "Cannot write %s\n", path.c_str()); return false; }
+    if (gears > 0) e.setDrivetrain(gears, 260);
+    e.setFollow(true); e.warmStart();
+    struct Leg { double sec, pedal, accel; };                         // accel in m/s^2
+    static const Leg legs[] = {{2, 0, 0}, {1.5, 0.6, 0}, {1, 0, 0}, {4.2, 1, 6.6}, {3, 0.15, 0}, {2.5, 0, -2}, {3, 1, 4.5}, {2, 0.2, 0},
+                               {6.5, 0, -6}, {2, 0, 0}};
+    const int block = 128; std::vector<float> buf(block * 2);
+    double t = 0, v = 0, nextObd = 0, legEnd = 0; size_t leg = 0; double worst = 0;
+    struct Reading { double at, kmh, pedal; bool brake; }; std::vector<Reading> air;     // readings still "on the wire"
+    const size_t nLegs = sizeof legs / sizeof legs[0];
+    for (long k = 0; leg < nLegs; ++k) {
+        if (legEnd == 0) legEnd = t + legs[leg].sec;
+        const Leg& L = legs[leg];
+        v = std::max(0.0, v + L.accel * block / RATE);
+        if (t >= nextObd) { air.push_back({t + 0.07, std::floor(v * 3.6 * 64) / 64, L.pedal, L.accel < -3}); nextObd = t + 0.09; }
+        while (!air.empty() && air.front().at <= t) { f.update(t, air.front().kmh, air.front().pedal, air.front().brake, -1); air.erase(air.begin()); }
+        f.apply(e, t);
+        st.render(e, buf.data(), block);
+        w.write(buf.data(), buf.size());
+        const Telemetry tm = e.telemetry();
+        worst = std::max(worst, std::fabs(tm.kmh - v * 3.6));
+        if (log && k % 38 == 0) std::printf("%6.2f car %5.1f km/h pedal %.2f | sim %5.1f km/h gear %d rpm %6.0f thr %.2f%s\n",
+                                            t, v * 3.6, L.pedal, tm.kmh, tm.gear, tm.rpm, tm.throttle, tm.shifting ? " shift" : "");
+        t += static_cast<double>(block) / RATE;
+        if (t >= legEnd) { ++leg; legEnd = 0; }
+    }
+    w.close();
+    std::printf("%-22s -> %s   (follow mode, worst speed error %.1f km/h)\n", spec.name.c_str(), path.c_str(), worst);
+    return true;
+}
+
+#ifndef FIRING_ORDER_LIBRARY     // an app that brings its own sound output and screen stops here
+
 // =============================================================================
 //  9. LIVE AUDIO OUTPUT: talks straight to the operating system
 // =============================================================================
@@ -2108,6 +2203,7 @@ static int usage(int code) {
               "firing-order --list                            list the engines\n"
               "firing-order --render <n> <file.wav> [sec] [mic]    write one engine (mic: 0 outside, 1 engine bay, 2 cabin)\n"
               "firing-order --render-all <folder> [sec]       write every engine\n"
+              "firing-order --follow <n> <file.wav> [gears]   write a test drive in follow mode (speed set from outside)\n"
               "firing-order --test                            check every engine on this computer\n"
               "firing-order --version");
     return code;
@@ -2144,7 +2240,14 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    if ((cmd == "--follow" || cmd == "--follow-trace") && argc >= 4) {
+        const int n = std::atoi(argv[2]);
+        if (n < 1 || n > static_cast<int>(specs.size())) { std::fprintf(stderr, "Engine number must be 1 to %zu\n", specs.size()); return 1; }
+        return renderFollow(specs[n - 1], argv[3], argc > 4 ? std::atoi(argv[4]) : 0, cmd == "--follow-trace") ? 0 : 1;
+    }
     if (cmd == "--test") return selfTest(specs);
     if (cmd == "--version") { std::puts("firing-order 1.1.1"); return 0; }
     return usage(cmd == "--help" || cmd == "-h" ? 0 : 1);
 }
+
+#endif  // FIRING_ORDER_LIBRARY

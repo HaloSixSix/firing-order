@@ -1,0 +1,45 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "org.firingorder.drive"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "org.firingorder.drive"
+        minSdk 31                       // Android 12: the current Bluetooth permissions
+        targetSdk 34
+        versionCode 1
+        versionName "1.1.1-car1"
+        ndk { abiFilters "arm64-v8a" }
+        externalNativeBuild { cmake { arguments "-DCMAKE_BUILD_TYPE=Release" } }
+    }
+
+    // One fixed key, kept in the repository, so a newer build installs over an older one.
+    signingConfigs {
+        shared {
+            storeFile file("../sideload.keystore")
+            storePassword "android"
+            keyAlias "sideload"
+            keyPassword "android"
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.shared
+            // The simulation needs optimisation to keep up with live audio, in debug builds too.
+            externalNativeBuild { cmake { arguments "-DCMAKE_BUILD_TYPE=Release" } }
+        }
+        release {
+            signingConfig signingConfigs.shared
+            minifyEnabled false
+        }
+    }
+    externalNativeBuild { cmake { path "src/main/cpp/CMakeLists.txt" } }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    lint { abortOnError false; checkReleaseBuilds false }
+}
